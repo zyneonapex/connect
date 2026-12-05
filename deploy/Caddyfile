@@ -1,0 +1,27 @@
+{
+	email {$APEX_ACME_EMAIL}
+}
+
+{$APEX_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	@internal path /actuator/* /error
+	@health path /actuator/health /actuator/health/*
+	handle @health {
+		reverse_proxy app:8080
+	}
+	handle @internal {
+		respond 404
+	}
+
+	handle {
+		reverse_proxy app:8080
+	}
+}

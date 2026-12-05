@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Admin tool for an Apex Connect installation created by deploy/install.sh.
+# Every changing command is logged to /var/log/apex-connect/admin.log.
+set -euo pipefail
+
+CONFIG_DIR=/etc/apex-connect
+ENV_FILE="$CONFIG_DIR/apex.env"
+INFO_FILE="$CONFIG_DIR/install.info"
+ADMIN_LOG=/var/log/apex-connect/admin.log
+UUID_PATTERN='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+usage() {
+    cat <<USAGE
+Usage: apexctl <command> [arguments]
+
+  status                      Show the state of all containers
+  logs [service]              Follow logs (services: app, postgres, caddy)
+  restart [service]           Restart all or one service
+  update                      Pull the latest code, rebuild and restart
+  backup                      Dump the database to \$APEX_DATA_DIR/backups (keeps 14 days)
+  restore <file>              Restore a database dump (asks for confirmation)
+  psql                        Open a SQL shell
+  allow <uuid> [note]         Add a Minecraft UUID to the allowlist
+  disallow <uuid>             Remove a Minecraft UUID from the allowlist
+  make-admin <uuid>           Give a user who signed in at least once the admin role
+  access-mode <allowlist|open>  Switch the access mode and restart the server
+USAGE
+}
+
+[[ $EUID -eq 0 ]] || { echo "Please run as root (sudo)." >&2; exit 1; }
+[[ -f "$ENV_FILE" && -f "$INFO_FILE" ]] || { echo "Apex Connect is not installed (run deploy/install.sh)." >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$INFO_FILE"
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+
+compose() { docker compose -f "$REPO_DIR/deploy/compose.yaml" --env-file "$ENV_FILE" "$@"; }
+audit() { mkdir -p "$(dirname "$ADMIN_LOG")"; printf '[%s] %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${SUDO_USER:-root}" "$*" >> "$ADMIN_LOG"; }
+sql() { compose exec -T postgres psql -U apex -d apex -v ON_ERROR_STOP=1 -q "$@"; }
+require_uuid() { [[ "${1:-}" =~ $UUID_PATTERN ]] || { echo "Not a valid UUID (with dashes): ${1:-}" >&2; exit 2; }; }
+
+command="${1:-}"
+shift || true
+case "$command" in
+    status)
+        compose ps
+        ;;
+    logs)
+        compose logs -f --tail=200 "$@"
+        ;;
+    restart)
+        audit "restart $*"
+        compose restart "$@"
+        ;;
+    update)
+        audit "update"
+        git -C "$REPO_DIR" pull --ff-only
+        compose up -d --build
+        ;;
+    backup)
+        dir="$APEX_DATA_DIR/backups"
+        install -d -m 700 "$dir"
+        file="$dir/apex-$(date -u +%Y%m%d-%H%M%S).dump"
+        compose exec -T postgres pg_dump -U apex -d apex -Fc > "$file"
+        chmod 600 "$file"
+        find "$dir" -name 'apex-*.dump' -mtime +14 -delete
+        echo "Backup written to $file"
+        ;;
+    restore)
+        file="${1:-}"
+        [[ -f "$file" ]] || { echo "Backup file not found: $file" >&2; exit 2; }
+        read -rp "This replaces the current database with $file. Type 'restore' to continue: " answer
+        [[ "$answer" == "restore" ]] || { echo "Aborted."; exit 1; }
+        audit "restore $file"
+        compose stop app
+        compose exec -T postgres pg_restore -U apex -d apex --clean --if-exists < "$file"
+        compose start app
+        ;;
+    psql)
+        compose exec postgres psql -U apex -d apex
+        ;;
+    allow)
+        require_uuid "${1:-}"
+        audit "allow $1"
+        sql -v uuid="$1" -v note="${2:-}" <<'SQL'
+INSERT INTO access_allowlist (user_id, note) VALUES (:'uuid', NULLIF(:'note', ''))
+ON CONFLICT (user_id) DO UPDATE SET note = EXCLUDED.note;
+INSERT INTO audit_log (actor_id, action, target_type, target_id, details)
+VALUES (NULL, 'allowlist.add', 'user', :'uuid', '{"source":"apexctl"}');
+SQL
+        echo "Added $1 to the allowlist."
+        ;;
+    disallow)
+        require_uuid "${1:-}"
+        audit "disallow $1"
+        sql -v uuid="$1" <<'SQL'
+DELETE FROM access_allowlist WHERE user_id = :'uuid';
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'uuid' AND revoked_at IS NULL;
+INSERT INTO audit_log (actor_id, action, target_type, target_id, details)
+VALUES (NULL, 'allowlist.remove', 'user', :'uuid', '{"source":"apexctl"}');
+SQL
+        echo "Removed $1 from the allowlist. Open access tokens expire within an hour."
+        ;;
+    make-admin)
+        require_uuid "${1:-}"
+        exists=$(sql -At -v uuid="$1" <<'SQL'
+SELECT count(*) FROM users WHERE id = :'uuid';
+SQL
+)
+        [[ "$exists" == "1" ]] || { echo "User $1 has not signed in yet. Sign in once with the NEX App first." >&2; exit 2; }
+        audit "make-admin $1"
+        sql -v uuid="$1" <<'SQL'
+UPDATE users SET role = 'admin' WHERE id = :'uuid';
+INSERT INTO audit_log (actor_id, action, target_type, target_id, details)
+VALUES (NULL, 'user.role', 'user', :'uuid', '{"to":"admin","source":"apexctl"}');
+SQL
+        echo "$1 is now admin. The role applies with the next token refresh (at most one hour)."
+        ;;
+    access-mode)
+        mode="${1:-}"
+        [[ "$mode" == "allowlist" || "$mode" == "open" ]] || { echo "Mode must be 'allowlist' or 'open'." >&2; exit 2; }
+        audit "access-mode $mode"
+        sql -v mode="$mode" <<'SQL'
+INSERT INTO server_settings (key, value) VALUES ('access.mode', to_jsonb(CAST(:'mode' AS text)))
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = NULL;
+INSERT INTO audit_log (actor_id, action, target_type, details)
+VALUES (NULL, 'access.mode', 'server', jsonb_build_object('to', CAST(:'mode' AS text), 'source', 'apexctl'));
+SQL
+        compose restart app
+        echo "Access mode set to $mode."
+        ;;
+    ""|-h|--help|help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: $command" >&2
+        usage
+        exit 2
+        ;;
+esac

@@ -1,0 +1,40 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+out/
+.vscode/
+
+# Local data
+data/
+
+# Secrets – never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets/
+application-local.yaml
+application-local.properties
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# AI
+CLAUDE.md
+/docs/NEX_INTEGRATION.md
+/docs/ARCHITECTURE.md
+/docs/DEPLOYMENT.md
+/docs/DEVELOPMENT.md
+README.md

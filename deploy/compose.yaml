@@ -1,0 +1,62 @@
+# Production stack. Started by deploy/install.sh and deploy/apexctl with
+# --env-file /etc/apex-connect/apex.env; never put real values into this file.
+name: apex-connect
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: apex
+      POSTGRES_USER: apex
+      POSTGRES_PASSWORD: ${APEX_DB_PASSWORD:?APEX_DB_PASSWORD is not set}
+    volumes:
+      - ${APEX_DATA_DIR:?APEX_DATA_DIR is not set}/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U apex -d apex"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [internal]
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: apex-connect-server:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APEX_DB_URL: jdbc:postgresql://postgres:5432/apex
+      APEX_DB_USER: apex
+      APEX_DB_PASSWORD: ${APEX_DB_PASSWORD}
+      APEX_STORAGE_ROOT: /data/files
+      APEX_ACCESS_DEFAULT_MODE: ${APEX_ACCESS_DEFAULT_MODE:-allowlist}
+      APEX_TURN_SECRET: ${APEX_TURN_SECRET:-}
+      APEX_LINK_SECRET: ${APEX_LINK_SECRET:-}
+      JAVA_TOOL_OPTIONS: ${APEX_JAVA_OPTS:--XX:MaxRAMPercentage=75}
+    volumes:
+      - ${APEX_DATA_DIR}/files:/data/files
+    networks: [internal]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APEX_DOMAIN: ${APEX_DOMAIN:?APEX_DOMAIN is not set}
+      APEX_ACME_EMAIL: ${APEX_ACME_EMAIL:?APEX_ACME_EMAIL is not set}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${APEX_DATA_DIR}/caddy/data:/data
+      - ${APEX_DATA_DIR}/caddy/config:/config
+    networks: [internal]
+
+networks:
+  internal:
