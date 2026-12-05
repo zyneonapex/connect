@@ -20,7 +20,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 | Module | Artifact | Content |
 |---|---|---|
-| `protocol` | `com.zyneonstudios.apex:apex-connect-protocol` (GitHub Packages, Java 21) | Data types shared by server and clients |
+| `protocol` | `com.zyneonstudios.apex:apex-connect-protocol` (GitHub Packages) | Data types shared by server and clients |
 | `server` | `apex-connect-server.jar` | Spring Boot server |
 
 ## Documentation

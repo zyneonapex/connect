@@ -16,10 +16,6 @@ dependencies {
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
-tasks.compileJava {
-    options.release = 21
-}
-
 publishing {
     publications {
         create<MavenPublication>("protocol") {
